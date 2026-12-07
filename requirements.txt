@@ -1,0 +1,6 @@
+streamlit
+anthropic
+sqlglot
+pandas
+plotly
+pytest
