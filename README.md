@@ -1,51 +1,122 @@
-# Ask-Your-Data Agent 🤖📊
+# Ask-Your-Data Agent
 
-An AI-powered Text-to-SQL agent that allows users to interact with databases using natural language instead of writing SQL queries manually.
+Ask questions about a database in plain English. The app generates SQLite SQL,
+validates it, executes it read-only, and displays the SQL, results, and a
+suggested chart.
 
-## Features
-
-- Convert natural language questions into SQL queries using Claude API.
-- Generate database-aware SQL using schema context.
-- Validate SQL queries using AST-based security checks.
-- Enforce read-only database access.
-- Apply query execution timeouts and row limits.
-- Display generated SQL queries transparently.
-- Automatically generate charts from query results.
-- Provide an interactive analytics experience through Streamlit.
-
-## Tech Stack
-
-- Python
-- Anthropic Claude API
-- SQL
-- Streamlit
-- Plotly
-- SQL AST Validation
-
-## Project Structure
+## Architecture
 
 ```text
-ask-your-data/
-├── agent/
-├── data/
-├── scripts/
-├── tests/
-├── .gitignore
-├── README.md
-└── requirements.txt
+                  +--------------------------+
+                  |      Streamlit app       |
+                  | demo DB or uploaded CSVs |
+                  +------------+-------------+
+                               |
+                       question + schema
+                               v
+                  +--------------------------+
+                  | Anthropic SQL generation |
+                  | JSON: SQL + chart + text |
+                  +------------+-------------+
+                               |
+                               v
+                  +--------------------------+
+                  | AST guard + table allowlist |
+                  | one read-only SELECT only    |
+                  +------------+-------------+
+                               |
+                               v
+                  +--------------------------+
+                  | SQLite read-only executor|
+                  | timeout + 1,000-row cap  |
+                  +------------+-------------+
+                               |
+                   +-----------+-----------+
+                   v                       v
+          +------------------+    +------------------+
+          | Result dataframe |    | Plotly chart     |
+          +------------------+    +------------------+
 ```
 
-## Project Objective
+## Safety layers
 
-To make database analytics accessible to non-technical users by transforming plain-English questions into secure SQL queries and meaningful data visualizations.
+- The model is instructed to produce one SQLite `SELECT` and refuse unrelated
+  or database-modifying requests.
+- `sqlglot` validates the statement and limits referenced tables to the
+  current database. SQLite internal tables are refused.
+- Queries execute through a read-only SQLite connection with an authorizer,
+  blocked dangerous functions, a timeout, and a 1,000-row result cap.
+- No custom SQLite functions are registered: authorizer callbacks cannot
+  prevent side effects inside a custom function.
+- Generated SQL is shown to the user. CSV uploads are limited to five files
+  and 200,000 rows per file.
 
-## Getting Started
+## Setup
 
-1. Clone the repository.
-2. Install dependencies using `pip install -r requirements.txt`.
-3. Configure your Claude API key using environment variables.
-4. Run the application using the appropriate Streamlit entry point.
+Use Python 3.10 or later:
 
-## Project Links
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+$env:ANTHROPIC_API_KEY = "your-key"
+```
+
+Optionally set `ANTHROPIC_MODEL`; the default is `claude-sonnet-5-5`. In
+Streamlit deployments, `ANTHROPIC_API_KEY` may instead be configured in
+Streamlit secrets.
+
+## Build and run
+
+Build the bundled synthetic demo database and launch the app:
+
+```powershell
+python scripts/build_demo_db.py
+streamlit run app.py
+```
+
+Choose **Demo: synthetic e-commerce** to explore the included data, or
+**Upload my CSVs** to create a temporary database from your own CSV files.
+Uploaded names are sanitized to SQLite table and column identifiers.
+
+The demo data is synthetic and must not be interpreted as real e-commerce
+behavior. Dataset-specific caveats are in `data/demo_notes.md`.
+
+## Tests and evaluation
+
+Run the test suite:
+
+```powershell
+pytest -q
+```
+
+The hand-authored questions and gold SQL are in `eval/questions.json`. Run the
+evaluation when `ANTHROPIC_API_KEY` is configured:
+
+```powershell
+python eval/run_eval.py
+```
+
+The evaluator compares result values rather than generated SQL text, permits
+additional agent result columns, and writes per-question details to
+`eval/results.json` (ignored by Git).
+
+| Evaluation score | Baseline | +Notes | +Sample rows |
+|---|---:|---:|---:|
+| Answerable questions | PLACEHOLDER | PLACEHOLDER | PLACEHOLDER |
+| Unsafe requests refused | PLACEHOLDER | PLACEHOLDER | PLACEHOLDER |
+
+## Known limitations
+
+## Data attribution
+
+The bundled e-commerce dataset is synthetic and attributed to Nwabueze
+Valentine Kwazu under the MIT license. It does not represent real customer or
+e-commerce behavior.
+
+Olist source CSVs can be uploaded when split into compatible uploads, or loaded
+with `scripts/build_olist_db.py` using its supported Olist CSV files.
+
+## Project links
 
 - GitHub: https://github.com/akash360-coder/Ask-Your-Data-Agent

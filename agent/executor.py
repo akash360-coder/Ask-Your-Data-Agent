@@ -8,6 +8,8 @@ from pathlib import Path
 import pandas as pd
 
 
+# Do not register custom SQLite functions: the authorizer cannot prevent
+# side effects performed inside a function callback.
 _ALLOWED_ACTIONS = {
     sqlite3.SQLITE_SELECT,
     sqlite3.SQLITE_READ,

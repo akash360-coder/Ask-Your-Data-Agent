@@ -2,3 +2,6 @@ __pycache__/
 .pytest_cache/
 *.py[cod]
 data/*.sqlite
+!data/demo.sqlite
+feedback.jsonl
+eval/results.json
