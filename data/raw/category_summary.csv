@@ -1,0 +1,9 @@
+product_category,total_orders,total_revenue,avg_review_score,avg_delivery_days,churn_rate_%
+Beauty,65,88574.86,3.8,14.8,38.7
+Books,47,69100.48,3.83,19.8,42.6
+Clothing,77,106872.16,3.9,16.9,33.3
+Electronics,86,132072.92,3.8,16.7,35.8
+Food & Beverage,31,42776.47,3.87,16.6,22.1
+Home & Garden,69,85526.13,3.64,16.9,41.5
+Sports,56,69355.77,3.75,15.8,22.8
+Toys,40,58416.17,3.42,16.6,37.2
