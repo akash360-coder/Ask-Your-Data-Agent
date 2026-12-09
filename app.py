@@ -132,6 +132,7 @@ def main() -> None:
     st.title("Ask-Your-Data Agent")
     st.caption("Ask questions about your data in plain English.")
 
+    api_key_override: str | None = None
     with st.sidebar:
         mode = st.radio(
             "Data source",
@@ -147,12 +148,17 @@ def main() -> None:
             st.warning("Set LLM_PROVIDER to either 'gemini' or 'anthropic'.")
         else:
             api_key = os.environ.get(key_name)
+            if provider == "gemini":
+                api_key_override = st.text_input(
+                    "Use your own Gemini API key (optional)",
+                    type="password",
+                )
             if not api_key and st.runtime.exists():
                 try:
                     api_key = st.secrets.get(key_name)
                 except StreamlitSecretNotFoundError:
                     api_key = None
-            if not api_key:
+            if not api_key and not api_key_override:
                 st.warning(f"No model API key configured. Set `{key_name}` to continue.")
 
     db_path: str | None = None
@@ -245,6 +251,7 @@ def main() -> None:
             db_path,
             schema=_cached_schema(db_path),
             notes=notes,
+            api_key=api_key_override or None,
         )
     st.session_state["chat_history"].append({"question": question, "answer": answer})
     _render_answer(answer, len(st.session_state["chat_history"]) - 1)

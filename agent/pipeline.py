@@ -51,6 +51,7 @@ def ask(
     schema: str | None = None,
     notes: str = "",
     generate: GenerateFunction = llm.generate_sql,
+    api_key: str | None = None,
 ) -> Answer:
     """Generate SQL, refuse unsafe requests, and retry database errors twice."""
     if len(question) > 500:
@@ -75,16 +76,24 @@ def ask(
 
     for attempt in range(1, 4):
         try:
+            generate_options: dict[str, object] = {
+                "history_error": history_error,
+                "notes": notes,
+            }
+            if api_key is not None:
+                generate_options["api_key"] = api_key
             generated = generate(
                 question,
                 schema_text,
-                history_error=history_error,
-                notes=notes,
+                **generate_options,
             )
         except RuntimeError as error:
+            error_message = str(error)
+            if not error_message.startswith("DAILY_QUOTA:"):
+                error_message = f"Could not generate SQL: {error_message}"
             return Answer(
                 "error", question, last_sql, last_explanation, last_chart_type,
-                None, f"Could not generate SQL: {error}", False, attempt, True,
+                None, error_message, False, attempt, True,
             )
         except ValueError as error:
             return Answer(

@@ -75,7 +75,9 @@ $env:ANTHROPIC_MODEL = "claude-sonnet-5-5"
 
 `GEMINI_MODEL` defaults to `gemini-2.5-flash`; `ANTHROPIC_MODEL` defaults to
 `claude-sonnet-5-5`. In Streamlit deployments, configure `GEMINI_API_KEY` or
-`ANTHROPIC_API_KEY` in Streamlit secrets.
+`ANTHROPIC_API_KEY` in Streamlit secrets. When using Gemini, the sidebar also
+accepts an optional session-only API key; it is not written to application
+storage or logs.
 
 ## Build and run
 
@@ -106,8 +108,12 @@ evaluation when the selected provider's API key is configured. It waits four
 seconds between questions by default; change that delay with `--sleep`:
 
 ```powershell
-python eval/run_eval.py --sleep 4
+python eval/run_eval.py --sleep 4 --max-requests 10
 ```
+
+Use `--resume` to continue from `eval/results.json` with the same provider and
+model. Questions completed as correct, refused, or wrong are skipped; model
+errors are retried.
 
 The evaluator compares result values rather than generated SQL text, permits
 additional agent result columns, and writes per-question details to

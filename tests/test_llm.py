@@ -129,3 +129,63 @@ def test_gemini_retry_exhaustion_raises_busy_error(
 
     assert calls == 4
     assert delays == [2, 4, 8]
+
+
+def test_gemini_daily_quota_is_not_retried(monkeypatch: pytest.MonkeyPatch):
+    calls = 0
+    delays: list[int] = []
+
+    class FakeModels:
+        def generate_content(self, **_kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            raise errors.APIError(
+                429,
+                {
+                    "error": {
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": "PerDay quota: requests per day. Retry in 24 hours.",
+                        "details": [{"retryDelay": "24h"}],
+                    }
+                },
+            )
+
+    class FakeClient:
+        def __init__(self, *, api_key: str):
+            self.models = FakeModels()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "server-key")
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-test")
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"^DAILY_QUOTA:gemini-test retry delay: 24h",
+    ):
+        llm._complete_gemini("system", [])
+
+    assert calls == 1
+    assert delays == []
+
+
+def test_gemini_uses_per_request_key_without_changing_server_key(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    observed_keys: list[str] = []
+
+    class FakeModels:
+        def generate_content(self, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(text="response")
+
+    class FakeClient:
+        def __init__(self, *, api_key: str):
+            observed_keys.append(api_key)
+            self.models = FakeModels()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "server-key")
+    monkeypatch.setattr(genai, "Client", FakeClient)
+
+    assert llm._complete_gemini("system", [], api_key="session-key") == "response"
+    assert observed_keys == ["session-key"]
+    assert llm.os.environ["GEMINI_API_KEY"] == "server-key"

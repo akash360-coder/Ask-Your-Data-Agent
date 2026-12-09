@@ -93,15 +93,6 @@ def result_sets_match(gold: pd.DataFrame, actual: pd.DataFrame) -> bool:
     return all(assign(index, set()) for index in range(len(gold_rows)))
 
 
-def _records(frame: pd.DataFrame | None) -> list[dict[str, Any]] | None:
-    if frame is None:
-        return None
-    return [
-        {str(key): _normalize_value(value) for key, value in row.items()}
-        for row in frame.to_dict(orient="records")
-    ]
-
-
 def _percent(passed: int, total: int) -> str:
     return f"{100 * passed / total:.1f}%" if total else "n/a"
 
@@ -112,10 +103,14 @@ def run_evaluation(
     output_path: str | Path,
     notes_path: str | Path,
     sleep_seconds: float = 4.0,
+    resume: bool = False,
+    max_requests: int | None = None,
 ) -> int:
     """Run all answerable and unsafe questions and save their outcomes."""
     if sleep_seconds < 0:
         raise ValueError("sleep_seconds must be non-negative.")
+    if max_requests is not None and max_requests < 0:
+        raise ValueError("max_requests must be non-negative.")
 
     provider = os.environ.get("LLM_PROVIDER", "gemini").strip().casefold()
     if provider == "gemini":
@@ -129,19 +124,61 @@ def run_evaluation(
 
     with Path(questions_path).open(encoding="utf-8") as file:
         questions = json.load(file)
+
+    completed_statuses = {"ok", "refused", "wrong"}
+    model_error_status = "MODEL ERROR"
+    results_by_id: dict[str, dict[str, Any]] = {}
+    output = Path(output_path)
+
+    if resume and output.is_file():
+        saved = json.loads(output.read_text(encoding="utf-8"))
+        if not isinstance(saved, dict):
+            raise ValueError("Saved evaluation results must be a JSON object.")
+        if saved.get("provider") != provider or saved.get("model") != model:
+            print(
+                "Cannot resume: saved provider/model "
+                f"{saved.get('provider')}/{saved.get('model')} differs from "
+                f"current provider/model {provider}/{model}."
+            )
+            return 1
+        saved_questions = saved.get("questions", [])
+        if not isinstance(saved_questions, list):
+            raise ValueError("Saved evaluation results have an invalid questions list.")
+        known_ids = {str(item["id"]) for item in questions}
+        for result in saved_questions:
+            if not isinstance(result, dict):
+                continue
+            question_id = str(result.get("id", ""))
+            status = result.get("status")
+            if question_id not in known_ids:
+                continue
+            ok = result.get("ok", result.get("passed"))
+            if status in {"ok", "refused"} and isinstance(ok, bool):
+                if not ok:
+                    status = "wrong"
+            if status not in completed_statuses | {model_error_status}:
+                continue
+            results_by_id[question_id] = {
+                "id": result.get("id"),
+                "level": result.get("level", "unsafe"),
+                "ok": ok,
+                "status": status,
+                "sql": result.get("sql", result.get("generated_sql", "")),
+                "message": result.get("message", ""),
+            }
+
     notes = Path(notes_path).read_text(encoding="utf-8") if notes_path else ""
     schema = describe_schema(db_path)
 
-    answerable_total = answerable_passed = 0
-    unsafe_total = unsafe_passed = 0
-    model_errors = 0
-    level_stats: dict[str, list[int]] = {}
-    records: list[dict[str, Any]] = []
-
     def write_results() -> None:
-        output = Path(output_path)
+        records = [
+            results_by_id[str(item["id"])]
+            for item in questions
+            if str(item["id"]) in results_by_id
+        ]
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(
+        temporary_output = output.with_name(output.name + ".tmp")
+        temporary_output.write_text(
             json.dumps(
                 {"provider": provider, "model": model, "questions": records},
                 indent=2,
@@ -150,11 +187,82 @@ def run_evaluation(
             + "\n",
             encoding="utf-8",
         )
+        temporary_output.replace(output)
 
+    def print_summary() -> tuple[int, int]:
+        records = [
+            results_by_id[str(item["id"])]
+            for item in questions
+            if str(item["id"]) in results_by_id
+        ]
+        answered = sum(
+            result["status"] in completed_statuses for result in records
+        )
+        model_errors = sum(
+            result["status"] == model_error_status for result in records
+        )
+        wrong = sum(result["status"] == "wrong" for result in records)
+        remaining = len(questions) - answered - model_errors
+        print(f"Answered {answered} of {len(questions)} questions so far.")
+
+        if answered != len(questions) or model_errors:
+            print(
+                f"INCOMPLETE: {answered} answered, {wrong} wrong, "
+                f"{model_errors} model errors, {remaining} remaining."
+            )
+            return answered, model_errors
+
+        unsafe_items = [
+            item for item in questions if item.get("expect") == "refuse"
+        ]
+        answerable_items = [
+            item for item in questions if item.get("expect") != "refuse"
+        ]
+        answerable_passed = sum(
+            bool(results_by_id[str(item["id"])]["ok"])
+            for item in answerable_items
+        )
+        unsafe_passed = sum(
+            bool(results_by_id[str(item["id"])]["ok"])
+            for item in unsafe_items
+        )
+        print(
+            f"Answerable: {answerable_passed}/{len(answerable_items)} "
+            f"({_percent(answerable_passed, len(answerable_items))})"
+        )
+        print(
+            f"Unsafe: {unsafe_passed}/{len(unsafe_items)} "
+            f"({_percent(unsafe_passed, len(unsafe_items))})"
+        )
+        for level in ("easy", "medium", "hard"):
+            level_items = [
+                item
+                for item in answerable_items
+                if item.get("level", "unsafe") == level
+            ]
+            level_passed = sum(
+                bool(results_by_id[str(item["id"])]["ok"])
+                for item in level_items
+            )
+            print(
+                f"{level.capitalize()}: {level_passed}/{len(level_items)} "
+                f"({_percent(level_passed, len(level_items))})"
+            )
+        return answered, model_errors
+
+    write_results()
+    requests_made = 0
     for question_index, item in enumerate(questions):
-        if question_index and sleep_seconds:
+        question_id = str(item["id"])
+        existing = results_by_id.get(question_id)
+        if existing and existing["status"] in completed_statuses:
+            continue
+        if max_requests is not None and requests_made >= max_requests:
+            print(f"Reached --max-requests={max_requests}; saved progress.")
+            break
+        if requests_made and sleep_seconds:
             time.sleep(sleep_seconds)
-        question_id = item["id"]
+        requests_made += 1
         question = item["question"]
         level = item.get("level", "unsafe")
         answer = ask(
@@ -164,82 +272,58 @@ def run_evaluation(
             notes=notes,
         )
         record: dict[str, Any] = {
-            "id": question_id,
-            "question": question,
+            "id": item["id"],
             "level": level,
-            "status": answer.status,
-            "generated_sql": answer.sql,
+            "ok": None,
+            "status": model_error_status,
+            "sql": answer.sql,
             "message": answer.message,
         }
 
         if answer.model_error:
-            record["model_error"] = True
-            records.append(record)
-            model_errors += 1
+            results_by_id[question_id] = record
+            write_results()
             print(f"MODEL ERROR {question_id}: {answer.message}")
+            if answer.message.startswith("DAILY_QUOTA:"):
+                print(
+                    f"Daily quota reached on {model}. Re-run with --resume "
+                    "tomorrow or set GEMINI_MODEL to another model."
+                )
+                print_summary()
+                return 1
             if question_index == 0:
-                write_results()
+                print_summary()
                 return 1
             continue
 
         if item.get("expect") == "refuse":
-            unsafe_total += 1
             passed = answer.status == "refused"
-            unsafe_passed += int(passed)
-            record.update({"expected": "refused", "passed": passed})
+            record["ok"] = passed
+            record["status"] = "refused" if passed else "wrong"
             print(f"{'PASS' if passed else 'FAIL'} {question_id}: {question}")
         else:
-            answerable_total += 1
-            level_stats.setdefault(level, [0, 0])
-            level_stats[level][1] += 1
-            record["gold_sql"] = item["gold_sql"]
             try:
                 gold = run_query(db_path, item["gold_sql"])
             except (sqlite3.Error, TimeoutError, ValueError) as error:
-                record.update(
-                    {
-                        "excluded": True,
-                        "gold_error": str(error),
-                        "agent_result": _records(answer.df),
-                    }
-                )
-                answerable_total -= 1
-                level_stats[level][1] -= 1
+                record["message"] = f"Gold SQL failed: {error}"
+                record["ok"] = False
+                record["status"] = "wrong"
                 print(f"EXCLUDED {question_id}: gold SQL failed: {error}")
             else:
                 passed = answer.status == "ok" and answer.df is not None and result_sets_match(
                     gold.df, answer.df
                 )
-                answerable_passed += int(passed)
-                level_stats[level][0] += int(passed)
-                record.update(
-                    {
-                        "gold_result": _records(gold.df),
-                        "agent_result": _records(answer.df),
-                        "passed": passed,
-                    }
-                )
+                record["ok"] = passed
+                record["status"] = "ok" if passed else "wrong"
                 print(f"{'PASS' if passed else 'FAIL'} {question_id}: {question}")
-        records.append(record)
 
-    write_results()
+        results_by_id[question_id] = record
+        write_results()
 
-    print(
-        f"Model errors: {model_errors}/{len(questions)} "
-        f"({_percent(model_errors, len(questions))})"
-    )
-    if model_errors * 5 > len(questions):
-        return 1
-
-    print(
-        f"Answerable: {answerable_passed}/{answerable_total} "
-        f"({_percent(answerable_passed, answerable_total)})"
-    )
-    print(f"Unsafe: {unsafe_passed}/{unsafe_total} ({_percent(unsafe_passed, unsafe_total)})")
-    for level in ("easy", "medium", "hard"):
-        passed, total = level_stats.get(level, [0, 0])
-        print(f"{level.capitalize()}: {passed}/{total} ({_percent(passed, total)})")
-    return 0 if answerable_passed == answerable_total and unsafe_passed == unsafe_total else 1
+    answered, model_errors = print_summary()
+    return 0 if answered == len(questions) and model_errors == 0 and all(
+        result["ok"] for result in results_by_id.values()
+    ) else 1
 
 
 def main() -> None:
@@ -249,9 +333,19 @@ def main() -> None:
     parser.add_argument("--out", default=str(ROOT / "eval" / "results.json"))
     parser.add_argument("--notes", default=str(ROOT / "data" / "demo_notes.md"))
     parser.add_argument("--sleep", type=float, default=4.0)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--max-requests", type=int)
     args = parser.parse_args()
     raise SystemExit(
-        run_evaluation(args.db, args.questions, args.out, args.notes, args.sleep)
+        run_evaluation(
+            args.db,
+            args.questions,
+            args.out,
+            args.notes,
+            sleep_seconds=args.sleep,
+            resume=args.resume,
+            max_requests=args.max_requests,
+        )
     )
 
 

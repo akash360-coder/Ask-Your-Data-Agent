@@ -41,11 +41,17 @@ Rules:
 """
 
 
-def _complete(system: str, messages: Sequence[dict[str, str]]) -> str:
+def _complete(
+    system: str,
+    messages: Sequence[dict[str, str]],
+    api_key: str | None = None,
+) -> str:
     """Dispatch one completion request to the configured model provider."""
     provider = os.environ.get("LLM_PROVIDER", "gemini").strip().casefold()
     if provider == "gemini":
-        return _complete_gemini(system, messages)
+        if api_key is None:
+            return _complete_gemini(system, messages)
+        return _complete_gemini(system, messages, api_key=api_key)
     if provider == "anthropic":
         return _complete_anthropic(system, messages)
     raise RuntimeError(
@@ -53,14 +59,18 @@ def _complete(system: str, messages: Sequence[dict[str, str]]) -> str:
     )
 
 
-def _complete_gemini(system: str, messages: Sequence[dict[str, str]]) -> str:
+def _complete_gemini(
+    system: str,
+    messages: Sequence[dict[str, str]],
+    api_key: str | None = None,
+) -> str:
     """Make a Gemini request and retry transient API overloads."""
     import streamlit as st
     from google import genai
     from google.genai import errors, types
     from streamlit.errors import StreamlitSecretNotFoundError
 
-    api_key = os.environ.get("GEMINI_API_KEY")
+    api_key = api_key or os.environ.get("GEMINI_API_KEY")
     if not api_key and st.runtime.exists():
         try:
             api_key = st.secrets.get("GEMINI_API_KEY")
@@ -96,6 +106,36 @@ def _complete_gemini(system: str, messages: Sequence[dict[str, str]]) -> str:
             error_text = (
                 f"{error.code} {error.status or ''} {error.message or ''} {error}"
             ).casefold()
+            daily_quota = error.code == 429 and any(
+                marker in error_text
+                for marker in ("perday", "per day", "requests per day")
+            )
+            if daily_quota:
+                retry_delay = "unspecified"
+                if isinstance(error.details, dict):
+                    error_body = error.details.get("error", error.details)
+                    if isinstance(error_body, dict):
+                        error_details = error_body.get("details", [])
+                        if isinstance(error_details, list):
+                            for detail in error_details:
+                                if isinstance(detail, dict):
+                                    delay = detail.get("retryDelay")
+                                    if isinstance(delay, str):
+                                        retry_delay = delay
+                                        break
+                if retry_delay == "unspecified" and error.message:
+                    retry_match = re.search(
+                        r"\bretry(?: in| after)?\s+([\d.]+\s*"
+                        r"(?:seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d))",
+                        error.message,
+                        flags=re.IGNORECASE,
+                    )
+                    if retry_match:
+                        retry_delay = retry_match.group(1)
+                raise RuntimeError(
+                    f"DAILY_QUOTA:{model} retry delay: {retry_delay}. {error}"
+                ) from error
+
             retryable = error.code in (429, 503) or any(
                 marker in error_text
                 for marker in (
@@ -207,6 +247,7 @@ def generate_sql(
     schema: str,
     history_error: dict[str, str] | None = None,
     notes: str = "",
+    api_key: str | None = None,
 ) -> dict[str, Any]:
     """Ask the model for validated-shape SQL JSON using the supplied context."""
     system_parts = [
@@ -245,4 +286,7 @@ def generate_sql(
             ]
         )
 
-    return _parse_response(_complete("\n\n".join(system_parts), messages))
+    system = "\n\n".join(system_parts)
+    if api_key is None:
+        return _parse_response(_complete(system, messages))
+    return _parse_response(_complete(system, messages, api_key=api_key))

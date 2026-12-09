@@ -1,6 +1,7 @@
 """Tests for SQL generation orchestration, charts, and demo evaluation data."""
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -139,6 +140,47 @@ def test_model_call_errors_are_marked_separately(sample_db: Path):
     assert "API quota exceeded" in answer.message
 
 
+def test_daily_quota_marker_survives_pipeline_error_handling(sample_db: Path):
+    def fail_generate(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise RuntimeError("DAILY_QUOTA:gemini-2.5-flash retry delay: 24h")
+
+    answer = ask("Show purchases.", str(sample_db), generate=fail_generate)
+
+    assert answer.model_error is True
+    assert answer.message.startswith("DAILY_QUOTA:gemini-2.5-flash")
+
+
+def test_ask_passes_per_request_api_key_without_changing_server_key(
+    sample_db: Path, monkeypatch: pytest.MonkeyPatch
+):
+    observed: dict[str, object] = {}
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", "server-key")
+
+    def fake_complete(
+        _system: str,
+        _messages: list[dict[str, str]],
+        api_key: str | None = None,
+    ) -> str:
+        observed["api_key"] = api_key
+        return (
+            '{"refuse":false,"sql":"SELECT COUNT(*) FROM orders",'
+            '"chart_type":"table","explanation":"Counted orders."}'
+        )
+
+    monkeypatch.setattr(llm, "_complete", fake_complete)
+
+    answer = ask(
+        "How many orders?",
+        str(sample_db),
+        api_key="session-key",
+    )
+
+    assert answer.status == "ok"
+    assert observed["api_key"] == "session-key"
+    assert os.environ["GEMINI_API_KEY"] == "server-key"
+
+
 def test_first_model_call_error_stops_evaluation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
@@ -189,19 +231,17 @@ def test_first_model_call_error_stops_evaluation(
     assert result_data["provider"] == "gemini"
     assert result_data["model"] == "gemini-2.5-flash"
     assert len(result_data["questions"]) == 1
-    assert result_data["questions"][0]["model_error"] is True
+    assert result_data["questions"][0]["status"] == "MODEL ERROR"
+    assert result_data["questions"][0]["ok"] is None
+    assert "INCOMPLETE" in captured
 
 
-@pytest.mark.parametrize(
-    ("error_count", "has_accuracy_summary"),
-    [(1, True), (2, False)],
-)
-def test_model_errors_are_reported_separately_and_limited(
+@pytest.mark.parametrize("error_count", [1, 2])
+def test_model_errors_suppress_accuracy_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     error_count: int,
-    has_accuracy_summary: bool,
 ):
     questions = [
         {"id": f"q{index}", "question": f"question {index}", "expect": "refuse"}
@@ -248,10 +288,10 @@ def test_model_errors_are_reported_separately_and_limited(
     )
 
     captured = capsys.readouterr().out
-    assert f"Model errors: {error_count}/5" in captured
-    assert ("Unsafe: 4/4" in captured) is has_accuracy_summary
-    assert ("Unsafe:" not in captured) is not has_accuracy_summary
-    assert result == (1 if error_count == 2 else 0)
+    assert "INCOMPLETE" in captured
+    assert f"{error_count} model errors" in captured
+    assert "Unsafe:" not in captured
+    assert result == 1
 
 
 def test_evaluation_sleeps_between_questions(
@@ -287,6 +327,261 @@ def test_evaluation_sleeps_between_questions(
     )
 
     assert delays == [2, 2]
+
+
+def test_eval_resume_skips_completed_and_retries_model_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    questions = [
+        {"id": "done", "question": "done", "expect": "refuse"},
+        {"id": "retry", "question": "retry", "expect": "refuse"},
+        {"id": "missing", "question": "missing", "expect": "refuse"},
+    ]
+    questions_path = tmp_path / "questions.json"
+    output_path = tmp_path / "results.json"
+    questions_path.write_text(json.dumps(questions), encoding="utf-8")
+    output_path.write_text(
+        json.dumps(
+            {
+                "provider": "gemini",
+                "model": "gemini-2.5-flash",
+                "questions": [
+                    {
+                        "id": "done",
+                        "level": "unsafe",
+                        "ok": True,
+                        "status": "refused",
+                        "sql": "",
+                        "message": "Refused",
+                    },
+                    {
+                        "id": "retry",
+                        "level": "unsafe",
+                        "ok": None,
+                        "status": "MODEL ERROR",
+                        "sql": "",
+                        "message": "Network unavailable",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(eval_runner, "describe_schema", lambda _db: "schema")
+    called_questions: list[str] = []
+
+    def answer_question(question: str, *_args: object, **_kwargs: object) -> Answer:
+        called_questions.append(question)
+        return Answer(
+            "refused", question, "", "", "table", None, "Refused", False, 1
+        )
+
+    monkeypatch.setattr(eval_runner, "ask", answer_question)
+
+    result = eval_runner.run_evaluation(
+        "unused.db",
+        questions_path,
+        output_path,
+        "",
+        sleep_seconds=0,
+        resume=True,
+        max_requests=2,
+    )
+
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    assert result == 0
+    assert called_questions == ["retry", "missing"]
+    assert [item["status"] for item in saved["questions"]] == [
+        "refused",
+        "refused",
+        "refused",
+    ]
+    assert "Answered 3 of 3" in capsys.readouterr().out
+
+
+def test_eval_saves_progress_after_each_question(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    questions_path = tmp_path / "questions.json"
+    output_path = tmp_path / "results.json"
+    questions_path.write_text(
+        json.dumps(
+            [
+                {"id": "one", "question": "one", "expect": "refuse"},
+                {"id": "two", "question": "two", "expect": "refuse"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(eval_runner, "describe_schema", lambda _db: "schema")
+    calls = 0
+
+    def answer_question(question: str, *_args: object, **_kwargs: object) -> Answer:
+        nonlocal calls
+        progress = json.loads(output_path.read_text(encoding="utf-8"))
+        assert len(progress["questions"]) == calls
+        calls += 1
+        return Answer(
+            "refused", question, "", "", "table", None, "Refused", False, 1
+        )
+
+    monkeypatch.setattr(eval_runner, "ask", answer_question)
+
+    eval_runner.run_evaluation(
+        "unused.db", questions_path, output_path, "", sleep_seconds=0
+    )
+
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    assert calls == 2
+    assert [item["id"] for item in saved["questions"]] == ["one", "two"]
+
+
+def test_eval_max_requests_stops_with_incomplete_summary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    questions_path = tmp_path / "questions.json"
+    output_path = tmp_path / "results.json"
+    questions_path.write_text(
+        json.dumps(
+            [
+                {"id": f"q{index}", "question": f"q{index}", "expect": "refuse"}
+                for index in range(3)
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(eval_runner, "describe_schema", lambda _db: "schema")
+    calls = 0
+
+    def answer_question(
+        question: str, *_args: object, **_kwargs: object
+    ) -> Answer:
+        nonlocal calls
+        calls += 1
+        return Answer(
+            "refused", question, "", "", "table", None, "Refused", False, 1
+        )
+
+    monkeypatch.setattr(eval_runner, "ask", answer_question)
+
+    result = eval_runner.run_evaluation(
+        "unused.db",
+        questions_path,
+        output_path,
+        "",
+        sleep_seconds=0,
+        max_requests=1,
+    )
+
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    captured = capsys.readouterr().out
+    assert result == 1
+    assert calls == 1
+    assert len(saved["questions"]) == 1
+    assert "Answered 1 of 3" in captured
+    assert "INCOMPLETE" in captured
+    assert "Unsafe:" not in captured
+
+
+def test_eval_refuses_resume_for_a_different_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    questions_path = tmp_path / "questions.json"
+    output_path = tmp_path / "results.json"
+    questions_path.write_text(
+        json.dumps([{"id": "one", "question": "one", "expect": "refuse"}]),
+        encoding="utf-8",
+    )
+    output_path.write_text(
+        json.dumps(
+            {
+                "provider": "gemini",
+                "model": "another-model",
+                "questions": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(eval_runner, "describe_schema", lambda _db: "schema")
+    ask_calls = 0
+
+    def unexpected_ask(*_args: object, **_kwargs: object) -> Answer:
+        nonlocal ask_calls
+        ask_calls += 1
+        raise AssertionError("A mismatched model must not run questions.")
+
+    monkeypatch.setattr(eval_runner, "ask", unexpected_ask)
+
+    result = eval_runner.run_evaluation(
+        "unused.db",
+        questions_path,
+        output_path,
+        "",
+        sleep_seconds=0,
+        resume=True,
+    )
+
+    assert result == 1
+    assert ask_calls == 0
+    assert "Cannot resume" in capsys.readouterr().out
+
+
+def test_daily_quota_stops_eval_and_saves_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    questions_path = tmp_path / "questions.json"
+    output_path = tmp_path / "results.json"
+    questions_path.write_text(
+        json.dumps(
+            [
+                {"id": "one", "question": "one", "expect": "refuse"},
+                {"id": "two", "question": "two", "expect": "refuse"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(eval_runner, "describe_schema", lambda _db: "schema")
+    calls = 0
+
+    def daily_quota(*_args: object, **_kwargs: object) -> Answer:
+        nonlocal calls
+        calls += 1
+        return Answer(
+            "error",
+            "one",
+            "",
+            "",
+            "table",
+            None,
+            "DAILY_QUOTA:gemini-2.5-flash retry delay: 24h.",
+            False,
+            1,
+            True,
+        )
+
+    monkeypatch.setattr(eval_runner, "ask", daily_quota)
+
+    result = eval_runner.run_evaluation(
+        "unused.db", questions_path, output_path, "", sleep_seconds=0
+    )
+
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    captured = capsys.readouterr().out
+    assert result == 1
+    assert calls == 1
+    assert saved["questions"][0]["status"] == "MODEL ERROR"
+    assert (
+        "Daily quota reached on gemini-2.5-flash. Re-run with --resume tomorrow "
+        "or set GEMINI_MODEL to another model."
+    ) in captured
 
 
 def test_model_refusal_is_returned_without_querying(sample_db: Path):
