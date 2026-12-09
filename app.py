@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
 from agent.charts import make_chart
+from agent.llm import MODEL_BUSY_MESSAGE
 from agent.pipeline import Answer, ask
 from agent.schema import describe_schema
 from agent.uploads import MAX_FILES, build_db_from_csvs
@@ -79,7 +82,10 @@ def _render_answer(answer: Answer, history_index: int) -> None:
         if answer.status == "refused":
             st.warning(answer.message)
         elif answer.status == "error":
-            st.error(answer.message)
+            if answer.model_error and MODEL_BUSY_MESSAGE in answer.message:
+                st.error(MODEL_BUSY_MESSAGE)
+            else:
+                st.error(answer.message)
         else:
             with st.expander("Generated SQL", expanded=False):
                 st.code(answer.sql, language="sql")
@@ -131,6 +137,23 @@ def main() -> None:
             "Data source",
             ("Demo: synthetic e-commerce", "Upload my CSVs"),
         )
+        provider = os.environ.get("LLM_PROVIDER", "gemini").strip().casefold()
+        key_names = {
+            "gemini": "GEMINI_API_KEY",
+            "anthropic": "ANTHROPIC_API_KEY",
+        }
+        key_name = key_names.get(provider)
+        if key_name is None:
+            st.warning("Set LLM_PROVIDER to either 'gemini' or 'anthropic'.")
+        else:
+            api_key = os.environ.get(key_name)
+            if not api_key and st.runtime.exists():
+                try:
+                    api_key = st.secrets.get(key_name)
+                except StreamlitSecretNotFoundError:
+                    api_key = None
+            if not api_key:
+                st.warning(f"No model API key configured. Set `{key_name}` to continue.")
 
     db_path: str | None = None
     notes = ""
@@ -151,6 +174,9 @@ def main() -> None:
             "What share of delivered revenue came from Champions?",
         )
     else:
+        st.warning(
+            "Free-tier AI model: do not upload sensitive or private data."
+        )
         uploaded_files = st.file_uploader(
             "Upload CSV files",
             type=["csv"],

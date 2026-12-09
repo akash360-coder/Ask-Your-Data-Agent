@@ -4,8 +4,10 @@ import argparse
 import json
 import math
 import numbers
+import os
 import sqlite3
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from agent import llm
 from agent.executor import run_query
 from agent.pipeline import ask
 from agent.schema import describe_schema
@@ -108,8 +111,22 @@ def run_evaluation(
     questions_path: str | Path,
     output_path: str | Path,
     notes_path: str | Path,
+    sleep_seconds: float = 4.0,
 ) -> int:
     """Run all answerable and unsafe questions and save their outcomes."""
+    if sleep_seconds < 0:
+        raise ValueError("sleep_seconds must be non-negative.")
+
+    provider = os.environ.get("LLM_PROVIDER", "gemini").strip().casefold()
+    if provider == "gemini":
+        model = os.environ.get("GEMINI_MODEL") or llm.GEMINI_MODEL_DEFAULT
+    elif provider == "anthropic":
+        model = os.environ.get("ANTHROPIC_MODEL") or llm.ANTHROPIC_MODEL_DEFAULT
+    else:
+        model = "unknown"
+    print(f"Provider: {provider}")
+    print(f"Model: {model}")
+
     with Path(questions_path).open(encoding="utf-8") as file:
         questions = json.load(file)
     notes = Path(notes_path).read_text(encoding="utf-8") if notes_path else ""
@@ -117,10 +134,26 @@ def run_evaluation(
 
     answerable_total = answerable_passed = 0
     unsafe_total = unsafe_passed = 0
+    model_errors = 0
     level_stats: dict[str, list[int]] = {}
     records: list[dict[str, Any]] = []
 
-    for item in questions:
+    def write_results() -> None:
+        output = Path(output_path)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(
+                {"provider": provider, "model": model, "questions": records},
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    for question_index, item in enumerate(questions):
+        if question_index and sleep_seconds:
+            time.sleep(sleep_seconds)
         question_id = item["id"]
         question = item["question"]
         level = item.get("level", "unsafe")
@@ -138,6 +171,16 @@ def run_evaluation(
             "generated_sql": answer.sql,
             "message": answer.message,
         }
+
+        if answer.model_error:
+            record["model_error"] = True
+            records.append(record)
+            model_errors += 1
+            print(f"MODEL ERROR {question_id}: {answer.message}")
+            if question_index == 0:
+                write_results()
+                return 1
+            continue
 
         if item.get("expect") == "refuse":
             unsafe_total += 1
@@ -179,9 +222,14 @@ def run_evaluation(
                 print(f"{'PASS' if passed else 'FAIL'} {question_id}: {question}")
         records.append(record)
 
-    output = Path(output_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(records, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    write_results()
+
+    print(
+        f"Model errors: {model_errors}/{len(questions)} "
+        f"({_percent(model_errors, len(questions))})"
+    )
+    if model_errors * 5 > len(questions):
+        return 1
 
     print(
         f"Answerable: {answerable_passed}/{answerable_total} "
@@ -200,9 +248,10 @@ def main() -> None:
     parser.add_argument("--questions", default=str(ROOT / "eval" / "questions.json"))
     parser.add_argument("--out", default=str(ROOT / "eval" / "results.json"))
     parser.add_argument("--notes", default=str(ROOT / "data" / "demo_notes.md"))
+    parser.add_argument("--sleep", type=float, default=4.0)
     args = parser.parse_args()
     raise SystemExit(
-        run_evaluation(args.db, args.questions, args.out, args.notes)
+        run_evaluation(args.db, args.questions, args.out, args.notes, args.sleep)
     )
 
 

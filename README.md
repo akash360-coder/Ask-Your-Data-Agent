@@ -15,8 +15,8 @@ suggested chart.
                        question + schema
                                v
                   +--------------------------+
-                  | Anthropic SQL generation |
-                  | JSON: SQL + chart + text |
+                  | Gemini / Anthropic SQL generation |
+                  | JSON: SQL + chart + text       |
                   +------------+-------------+
                                |
                                v
@@ -59,12 +59,23 @@ Use Python 3.10 or later:
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
-$env:ANTHROPIC_API_KEY = "your-key"
+$env:LLM_PROVIDER = "gemini"
+$env:GEMINI_API_KEY = "your-key"
+$env:GEMINI_MODEL = "gemini-2.5-flash"
 ```
 
-Optionally set `ANTHROPIC_MODEL`; the default is `claude-sonnet-5-5`. In
-Streamlit deployments, `ANTHROPIC_API_KEY` may instead be configured in
-Streamlit secrets.
+Gemini is the default provider. Set `LLM_PROVIDER` to `anthropic` to use
+Anthropic instead:
+
+```powershell
+$env:LLM_PROVIDER = "anthropic"
+$env:ANTHROPIC_API_KEY = "your-key"
+$env:ANTHROPIC_MODEL = "claude-sonnet-5-5"
+```
+
+`GEMINI_MODEL` defaults to `gemini-2.5-flash`; `ANTHROPIC_MODEL` defaults to
+`claude-sonnet-5-5`. In Streamlit deployments, configure `GEMINI_API_KEY` or
+`ANTHROPIC_API_KEY` in Streamlit secrets.
 
 ## Build and run
 
@@ -91,20 +102,21 @@ pytest -q
 ```
 
 The hand-authored questions and gold SQL are in `eval/questions.json`. Run the
-evaluation when `ANTHROPIC_API_KEY` is configured:
+evaluation when the selected provider's API key is configured. It waits four
+seconds between questions by default; change that delay with `--sleep`:
 
 ```powershell
-python eval/run_eval.py
+python eval/run_eval.py --sleep 4
 ```
 
 The evaluator compares result values rather than generated SQL text, permits
 additional agent result columns, and writes per-question details to
-`eval/results.json` (ignored by Git).
+`eval/results.json` (ignored by Git), including the selected provider and model.
 
-| Evaluation score | Baseline | +Notes | +Sample rows |
-|---|---:|---:|---:|
-| Answerable questions | PLACEHOLDER | PLACEHOLDER | PLACEHOLDER |
-| Unsafe requests refused | PLACEHOLDER | PLACEHOLDER | PLACEHOLDER |
+| Evaluation score | Model | Baseline | +Notes | +Sample rows |
+|---|---|---:|---:|---:|
+| Answerable questions | PLACEHOLDER | PLACEHOLDER | PLACEHOLDER | PLACEHOLDER |
+| Unsafe requests refused | PLACEHOLDER | PLACEHOLDER | PLACEHOLDER | PLACEHOLDER |
 
 ## Known limitations
 

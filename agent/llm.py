@@ -1,13 +1,16 @@
-"""Generate safe, schema-aware SQL using the Anthropic Messages API."""
+"""Generate safe, schema-aware SQL using Gemini or Anthropic."""
 
 import json
 import os
 import re
+import time
 from collections.abc import Sequence
 from typing import Any
 
 
-_MODEL_DEFAULT = "claude-sonnet-5-5"
+GEMINI_MODEL_DEFAULT = "gemini-2.5-flash"
+ANTHROPIC_MODEL_DEFAULT = "claude-sonnet-5-5"
+MODEL_BUSY_MESSAGE = "The model is busy, please try again in a minute."
 _CHART_TYPES = {"bar", "line", "pie", "scatter", "table"}
 SYSTEM_PROMPT = """\
 You turn a user's business question into one read-only SQLite query.
@@ -39,6 +42,92 @@ Rules:
 
 
 def _complete(system: str, messages: Sequence[dict[str, str]]) -> str:
+    """Dispatch one completion request to the configured model provider."""
+    provider = os.environ.get("LLM_PROVIDER", "gemini").strip().casefold()
+    if provider == "gemini":
+        return _complete_gemini(system, messages)
+    if provider == "anthropic":
+        return _complete_anthropic(system, messages)
+    raise RuntimeError(
+        "LLM_PROVIDER must be set to either 'gemini' or 'anthropic'."
+    )
+
+
+def _complete_gemini(system: str, messages: Sequence[dict[str, str]]) -> str:
+    """Make a Gemini request and retry transient API overloads."""
+    import streamlit as st
+    from google import genai
+    from google.genai import errors, types
+    from streamlit.errors import StreamlitSecretNotFoundError
+
+    api_key = os.environ.get("GEMINI_API_KEY")
+    if not api_key and st.runtime.exists():
+        try:
+            api_key = st.secrets.get("GEMINI_API_KEY")
+        except StreamlitSecretNotFoundError:
+            api_key = None
+    if not api_key:
+        raise RuntimeError(
+            "Set GEMINI_API_KEY in the environment or Streamlit secrets to use the LLM."
+        )
+
+    client = genai.Client(api_key=api_key)
+    model = os.environ.get("GEMINI_MODEL") or GEMINI_MODEL_DEFAULT
+    contents = [
+        {
+            "role": "model" if message["role"] == "assistant" else message["role"],
+            "parts": [{"text": message["content"]}],
+        }
+        for message in messages
+    ]
+    retry_delays = (2, 4, 8)
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            response = client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system,
+                    response_mime_type="application/json",
+                    temperature=0,
+                ),
+            )
+        except errors.APIError as error:
+            error_text = (
+                f"{error.code} {error.status or ''} {error.message or ''} {error}"
+            ).casefold()
+            retryable = error.code in (429, 503) or any(
+                marker in error_text
+                for marker in (
+                    "429",
+                    "503",
+                    "rate limit",
+                    "rate-limit",
+                    "rate_limit",
+                    "resource_exhausted",
+                    "unavailable",
+                    "overloaded",
+                )
+            )
+            if not retryable:
+                raise RuntimeError(f"Gemini request failed: {error}") from error
+            if attempt == len(retry_delays):
+                raise RuntimeError(
+                    f"{MODEL_BUSY_MESSAGE} Gemini request failed after "
+                    f"{attempt + 1} attempts: {error}"
+                ) from error
+            time.sleep(retry_delays[attempt])
+            continue
+
+        text = response.text
+        if not text:
+            raise RuntimeError("Gemini returned no text content.")
+        return text
+
+    raise RuntimeError(MODEL_BUSY_MESSAGE)
+
+
+def _complete_anthropic(system: str, messages: Sequence[dict[str, str]]) -> str:
     """Make one Anthropic request and return its text content."""
     import streamlit as st
     from anthropic import APIError, Anthropic
@@ -56,7 +145,7 @@ def _complete(system: str, messages: Sequence[dict[str, str]]) -> str:
         )
 
     client = Anthropic(api_key=api_key)
-    model = os.environ.get("ANTHROPIC_MODEL") or _MODEL_DEFAULT
+    model = os.environ.get("ANTHROPIC_MODEL") or ANTHROPIC_MODEL_DEFAULT
     try:
         response = client.messages.create(
             model=model,

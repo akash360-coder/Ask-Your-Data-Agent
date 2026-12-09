@@ -27,6 +27,7 @@ class Answer:
     message: str
     truncated: bool
     attempts: int
+    model_error: bool = False
 
 
 GenerateFunction = Callable[..., dict[str, object]]
@@ -80,7 +81,12 @@ def ask(
                 history_error=history_error,
                 notes=notes,
             )
-        except (RuntimeError, ValueError) as error:
+        except RuntimeError as error:
+            return Answer(
+                "error", question, last_sql, last_explanation, last_chart_type,
+                None, f"Could not generate SQL: {error}", False, attempt, True,
+            )
+        except ValueError as error:
             return Answer(
                 "error", question, last_sql, last_explanation, last_chart_type,
                 None, f"Could not generate SQL: {error}", False, attempt,
