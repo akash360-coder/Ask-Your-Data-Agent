@@ -150,6 +150,16 @@ def test_daily_quota_marker_survives_pipeline_error_handling(sample_db: Path):
     assert answer.message.startswith("DAILY_QUOTA:gemini-2.5-flash")
 
 
+def test_auth_error_marker_survives_pipeline_error_handling(sample_db: Path):
+    def fail_generate(*_args: object, **_kwargs: object) -> dict[str, object]:
+        raise RuntimeError("AUTH_ERROR:API_KEY_INVALID")
+
+    answer = ask("Show purchases.", str(sample_db), generate=fail_generate)
+
+    assert answer.model_error is True
+    assert answer.message.startswith("AUTH_ERROR:")
+
+
 def test_ask_passes_per_request_api_key_without_changing_server_key(
     sample_db: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -582,6 +592,55 @@ def test_daily_quota_stops_eval_and_saves_error(
         "Daily quota reached on gemini-2.5-flash. Re-run with --resume tomorrow "
         "or set GEMINI_MODEL to another model."
     ) in captured
+
+
+def test_auth_error_stops_eval_and_saves_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+):
+    questions_path = tmp_path / "questions.json"
+    output_path = tmp_path / "results.json"
+    questions_path.write_text(
+        json.dumps(
+            [
+                {"id": "one", "question": "one", "expect": "refuse"},
+                {"id": "two", "question": "two", "expect": "refuse"},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(eval_runner, "describe_schema", lambda _db: "schema")
+    calls = 0
+
+    def auth_error(*_args: object, **_kwargs: object) -> Answer:
+        nonlocal calls
+        calls += 1
+        return Answer(
+            "error",
+            "one",
+            "",
+            "",
+            "table",
+            None,
+            "AUTH_ERROR:API_KEY_INVALID",
+            False,
+            1,
+            True,
+        )
+
+    monkeypatch.setattr(eval_runner, "ask", auth_error)
+
+    result = eval_runner.run_evaluation(
+        "unused.db", questions_path, output_path, "", sleep_seconds=0
+    )
+
+    saved = json.loads(output_path.read_text(encoding="utf-8"))
+    captured = capsys.readouterr().out
+    assert result == 1
+    assert calls == 1
+    assert saved["questions"][0]["status"] == "MODEL ERROR"
+    assert "Invalid or missing API key. Check GEMINI_API_KEY." in captured
 
 
 def test_model_refusal_is_returned_without_querying(sample_db: Path):

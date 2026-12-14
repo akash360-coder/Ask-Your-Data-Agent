@@ -106,6 +106,12 @@ def _complete_gemini(
             error_text = (
                 f"{error.code} {error.status or ''} {error.message or ''} {error}"
             ).casefold()
+            auth_error = error.code in (401, 403) or (
+                error.code == 400 and "api_key_invalid" in error_text
+            )
+            if auth_error:
+                raise RuntimeError(f"AUTH_ERROR:{error}") from error
+
             daily_quota = error.code == 429 and any(
                 marker in error_text
                 for marker in ("perday", "per day", "requests per day")

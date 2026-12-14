@@ -291,6 +291,10 @@ def run_evaluation(
                 )
                 print_summary()
                 return 1
+            if answer.message.startswith("AUTH_ERROR:"):
+                print("Invalid or missing API key. Check GEMINI_API_KEY.")
+                print_summary()
+                return 1
             if question_index == 0:
                 print_summary()
                 return 1

@@ -89,7 +89,7 @@ def ask(
             )
         except RuntimeError as error:
             error_message = str(error)
-            if not error_message.startswith("DAILY_QUOTA:"):
+            if not error_message.startswith(("DAILY_QUOTA:", "AUTH_ERROR:")):
                 error_message = f"Could not generate SQL: {error_message}"
             return Answer(
                 "error", question, last_sql, last_explanation, last_chart_type,

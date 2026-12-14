@@ -169,6 +169,47 @@ def test_gemini_daily_quota_is_not_retried(monkeypatch: pytest.MonkeyPatch):
     assert delays == []
 
 
+@pytest.mark.parametrize(
+    ("code", "status", "message"),
+    [
+        (400, "INVALID_ARGUMENT", "API_KEY_INVALID"),
+        (401, "UNAUTHENTICATED", "Invalid API key"),
+        (403, "PERMISSION_DENIED", "API key is not authorized"),
+    ],
+)
+def test_gemini_auth_errors_are_not_retried(
+    monkeypatch: pytest.MonkeyPatch,
+    code: int,
+    status: str,
+    message: str,
+):
+    calls = 0
+    delays: list[int] = []
+
+    class FakeModels:
+        def generate_content(self, **_kwargs: object) -> None:
+            nonlocal calls
+            calls += 1
+            raise errors.APIError(
+                code,
+                {"error": {"status": status, "message": message}},
+            )
+
+    class FakeClient:
+        def __init__(self, *, api_key: str):
+            self.models = FakeModels()
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(genai, "Client", FakeClient)
+    monkeypatch.setattr(llm.time, "sleep", delays.append)
+
+    with pytest.raises(RuntimeError, match=r"^AUTH_ERROR:"):
+        llm._complete_gemini("system", [])
+
+    assert calls == 1
+    assert delays == []
+
+
 def test_gemini_uses_per_request_key_without_changing_server_key(
     monkeypatch: pytest.MonkeyPatch,
 ):
